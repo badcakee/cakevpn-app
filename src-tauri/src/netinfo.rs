@@ -142,6 +142,32 @@ pub fn current_network() -> CurrentNetwork {
     }
 }
 
+/// Which network this computer is on, as its router: the router's address
+/// and hardware address (two homes may both have 192.168.1.1, but not the
+/// same router). `None` when no router is found. CakeVPN's own tunnel (the
+/// default way out while connected) and other tunnels are skipped.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn router_id() -> Option<String> {
+    let tunnel_like = |name: &str| {
+        let n = name.to_ascii_lowercase();
+        n.starts_with("utun") || n.starts_with("tun") || n.contains("cakevpn") || n.contains("wintun")
+    };
+    let usable = |i: &netdev::Interface| {
+        i.is_up() && !tunnel_like(&i.name) && !tunnel_like(i.friendly_name.as_deref().unwrap_or("")) && i.gateway.is_some()
+    };
+    // Listing network cards panicked on some PCs in older netdev; never let it end the app.
+    let default = std::panic::catch_unwind(netdev::get_default_interface).ok().and_then(|r| r.ok()).filter(usable);
+    let card = default.or_else(|| std::panic::catch_unwind(netdev::get_interfaces).ok()?.into_iter().find(usable))?;
+    let router = card.gateway?;
+    let ip = router.ipv4.first().map(|ip| ip.to_string()).or_else(|| router.ipv6.first().map(|ip| ip.to_string()))?;
+    Some(format!("{ip}/{}", router.mac_addr))
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn router_id() -> Option<String> {
+    None
+}
+
 /// Reads the Wi-Fi's name. With `signal` it also reads how strong the Wi-Fi
 /// is, which on a Mac takes a slower system tool.
 pub fn network(signal: bool) -> Network {
@@ -242,14 +268,53 @@ pub async fn dns_path() -> DnsPath {
     }
 }
 
-/// Time to open a TCP connection to a location, in milliseconds.
-pub async fn tcp_ping(host: &str, port: u16) -> Option<u32> {
+/// One timed TCP connection, in microseconds; `None` when it didn't connect
+/// within `PING_TIMEOUT_MS`.
+async fn probe(target: std::net::SocketAddr) -> Option<u64> {
     let start = Instant::now();
-    let connect = tokio::net::TcpStream::connect((host, port));
-    match tokio::time::timeout(Duration::from_secs(3), connect).await {
-        Ok(Ok(_)) => Some(start.elapsed().as_millis() as u32),
+    let connect = tokio::net::TcpStream::connect(target);
+    match tokio::time::timeout(Duration::from_millis(cakevpn_proto::PING_TIMEOUT_MS), connect).await {
+        Ok(Ok(_)) => Some(start.elapsed().as_micros() as u64),
         _ => None,
     }
+}
+
+/// A location's ping: the middle of `PING_PROBES` connections one after
+/// another (see `ping_from_probes`); `None` when it didn't answer.
+async fn ping_location(host: &str, port: u16) -> Option<u32> {
+    use cakevpn_proto::{ping_from_probes, PING_PROBES, PING_TIMEOUT_MS};
+    let lookup = tokio::time::timeout(Duration::from_millis(PING_TIMEOUT_MS), tokio::net::lookup_host((host, port))).await;
+    let target = lookup.ok()?.ok()?.find(|a| a.is_ipv4())?;
+    let mut probes = Vec::with_capacity(PING_PROBES);
+    for _ in 0..PING_PROBES {
+        probes.push(probe(target).await);
+    }
+    ping_from_probes(&probes)
+}
+
+/// Pings every location (id, host, port) straight from this computer, for
+/// while CakeVPN's tunnel is down; `None` for one that didn't answer.
+///
+/// `Err` when a tunnel answered instead (a connection to `NOWHERE` went
+/// through): CakeVPN's own sing-box left behind by a helper that stopped,
+/// or another VPN that accepts connections itself. Those times are this
+/// computer's, the same few milliseconds for every location.
+pub async fn ping_locations(targets: Vec<(String, String, u16)>) -> Result<std::collections::HashMap<String, Option<u32>>, String> {
+    let canary = tokio::spawn(probe(std::net::SocketAddr::V4(cakevpn_proto::NOWHERE)));
+    let mut measuring = tokio::task::JoinSet::new();
+    for (id, host, port) in targets {
+        measuring.spawn(async move { (id, ping_location(&host, port).await) });
+    }
+    let mut pings = std::collections::HashMap::new();
+    while let Some(done) = measuring.join_next().await {
+        if let Ok((id, ms)) = done {
+            pings.insert(id, ms);
+        }
+    }
+    if canary.await.ok().flatten().is_some() {
+        return Err("the pings were answered by a tunnel on this computer".into());
+    }
+    Ok(pings)
 }
 
 #[cfg(test)]

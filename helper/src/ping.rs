@@ -1,6 +1,8 @@
-//! One ICMP echo to the router. The router sits on the local network, so the
-//! ping never goes through the tunnel and shows how good the Wi-Fi itself is.
+//! Pings: one ICMP echo to the router (it sits on the local network, so the
+//! ping never goes through the tunnel and shows how good the Wi-Fi itself
+//! is), and timed connections to the locations from outside the tunnel.
 
+use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
@@ -10,21 +12,31 @@ pub fn ping(target: Ipv4Addr, timeout: Duration, seq: u16) -> Result<Option<f64>
     imp::ping(target, timeout, seq)
 }
 
+/// Whether a network card's name says it is a tunnel (CakeVPN's or another).
+fn tunnel_like(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("utun") || n.starts_with("tun") || n.contains("cakevpn") || n.contains("wintun")
+}
+
+/// The computer's network cards. Listing them must never take the helper
+/// down: netdev 0.36 panicked on cards without a hardware address (Wintun
+/// and some virtual ones), which ended the whole service on Windows every
+/// 90 seconds. Such a panic is noted in the crash log and counts as no cards.
+fn interfaces() -> Vec<netdev::Interface> {
+    std::panic::catch_unwind(netdev::get_interfaces).unwrap_or_default()
+}
+
 /// The router of the network card that reaches the internet, skipping the
 /// tunnel's own interface.
 pub fn gateway() -> Option<Ipv4Addr> {
-    let tunnel_like = |name: &str| {
-        let n = name.to_ascii_lowercase();
-        n.starts_with("utun") || n.starts_with("tun") || n.contains("cakevpn") || n.contains("wintun")
-    };
-    if let Ok(iface) = netdev::get_default_interface() {
+    if let Ok(Ok(iface)) = std::panic::catch_unwind(netdev::get_default_interface) {
         if !tunnel_like(&iface.name) && !tunnel_like(iface.friendly_name.as_deref().unwrap_or("")) {
             if let Some(ip) = iface.gateway.as_ref().and_then(|g| g.ipv4.first()) {
                 return Some(*ip);
             }
         }
     }
-    netdev::get_interfaces()
+    interfaces()
         .into_iter()
         // On Windows the name is a GUID; the friendly name says "CakeVPN".
         .filter(|i| i.is_up() && !tunnel_like(&i.name) && !tunnel_like(i.friendly_name.as_deref().unwrap_or("")))
@@ -157,16 +169,40 @@ fn address_toward(gateway: Ipv4Addr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Ties a socket to the network interface that has `local`, so what it sends
-/// leaves there and not through the tunnel. A failure only means the ping
-/// comes out wrong, which `tcp_outside_tunnel` notices.
+/// The tunnel's own addresses (see singbox.rs).
+fn in_tunnel_range(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    (a, b, c) == (172, 19, 0) && d < 4
+}
+
+/// The address to measure from: this computer's address on the router's
+/// network, when it really is one of a network card that isn't a tunnel.
+///
+/// The router is looked up when connecting and then every 30 seconds. After
+/// a move to another network the old router is no longer on any card, so
+/// the way to it leads into the tunnel and the "outside" address was the
+/// tunnel's own: every location then showed the same few milliseconds,
+/// answered inside this computer. Such an address is never used.
+fn outside_address(gateway: Ipv4Addr) -> Option<(Ipv4Addr, Option<u32>)> {
+    let local = address_toward(gateway)?;
+    if local.is_loopback() || local.is_link_local() || in_tunnel_range(local) {
+        return None;
+    }
+    let card = interfaces().into_iter().find(|i| i.ipv4.iter().any(|n| n.addr() == local));
+    match card {
+        Some(card) if tunnel_like(&card.name) || tunnel_like(card.friendly_name.as_deref().unwrap_or("")) => None,
+        Some(card) => Some((local, Some(card.index))),
+        // The card can't be listed right now; the address is still the router's side.
+        None => Some((local, None)),
+    }
+}
+
+/// Ties a socket to the network card `index`, so what it sends leaves there
+/// and not through the tunnel. If this fails, the check against `NOWHERE`
+/// notices that the probes went into the tunnel.
 #[cfg(target_os = "macos")]
-fn keep_on_interface(socket: &tokio::net::TcpSocket, local: Ipv4Addr) {
+fn keep_on_interface(socket: &tokio::net::TcpSocket, index: u32) {
     use std::os::fd::AsRawFd;
-    let Some(index) = netdev::get_interfaces().into_iter().find(|i| i.ipv4.iter().any(|n| n.addr() == local)).map(|i| i.index)
-    else {
-        return;
-    };
     let index = index as libc::c_uint;
     unsafe {
         libc::setsockopt(
@@ -180,13 +216,9 @@ fn keep_on_interface(socket: &tokio::net::TcpSocket, local: Ipv4Addr) {
 }
 
 #[cfg(windows)]
-fn keep_on_interface(socket: &tokio::net::TcpSocket, local: Ipv4Addr) {
+fn keep_on_interface(socket: &tokio::net::TcpSocket, index: u32) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
-    let Some(index) = netdev::get_interfaces().into_iter().find(|i| i.ipv4.iter().any(|n| n.addr() == local)).map(|i| i.index)
-    else {
-        return;
-    };
     // IP_UNICAST_IF takes the interface index in network byte order.
     let index = index.to_be();
     unsafe {
@@ -195,30 +227,139 @@ fn keep_on_interface(socket: &tokio::net::TcpSocket, local: Ipv4Addr) {
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn keep_on_interface(_socket: &tokio::net::TcpSocket, _local: Ipv4Addr) {}
+fn keep_on_interface(_socket: &tokio::net::TcpSocket, _index: u32) {}
 
-/// Times a TCP connection to `host:port` that goes out on the router's
-/// network and not through the tunnel, in milliseconds.
-///
-/// Inside the tunnel a connection is answered by the tunnel itself in well
-/// under a millisecond. So when the tunnel takes everything (`through_tun`),
-/// a time that short means the connection didn't get outside, and no ping is
-/// better than a wrong one.
-pub async fn tcp_outside_tunnel(gateway: Option<Ipv4Addr>, host: &str, port: u16, through_tun: bool) -> Option<u32> {
-    use std::net::SocketAddr;
-    let target = tokio::net::lookup_host((host, port)).await.ok()?.find(|a| a.is_ipv4())?;
+/// Where probes leave from: nowhere in particular (the tunnel is down), or a
+/// network card's address (and the card, when known) outside the tunnel.
+#[derive(Clone, Copy)]
+struct Origin {
+    local: Option<Ipv4Addr>,
+    index: Option<u32>,
+}
+
+/// One timed TCP connection to `target`, in microseconds; `None` when it
+/// didn't connect within `PING_TIMEOUT_MS`.
+async fn probe(from: Origin, target: std::net::SocketAddr) -> Option<u64> {
+    use cakevpn_proto::PING_TIMEOUT_MS;
     let socket = tokio::net::TcpSocket::new_v4().ok()?;
-    if let Some(local) = gateway.and_then(address_toward) {
-        socket.bind(SocketAddr::new(local.into(), 0)).ok()?;
-        keep_on_interface(&socket, local);
-    } else if through_tun {
-        return None; // no way to tell which network leads outside
+    if let Some(local) = from.local {
+        socket.bind(std::net::SocketAddr::new(local.into(), 0)).ok()?;
+        if let Some(index) = from.index {
+            keep_on_interface(&socket, index);
+        }
     }
     let start = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(3), socket.connect(target)).await.ok()?.ok()?;
+    let stream = tokio::time::timeout(Duration::from_millis(PING_TIMEOUT_MS), socket.connect(target)).await.ok()?.ok()?;
     let elapsed = start.elapsed();
-    if through_tun && elapsed < Duration::from_micros(800) {
-        return None;
+    drop(stream);
+    Some(elapsed.as_micros() as u64)
+}
+
+/// A connection answered faster than this came from inside this computer:
+/// no server on the internet is that close.
+const TOO_FAST_US: u64 = 800;
+
+/// A location's ping: the middle of `PING_PROBES` tries one after another.
+/// `Err` when an answer was too fast to have come from the location.
+async fn ping_location(from: Origin, host: &str, port: u16, guard: bool) -> Result<Option<u32>, ()> {
+    use cakevpn_proto::{ping_from_probes, PING_PROBES, PING_TIMEOUT_MS};
+    let lookup = tokio::time::timeout(Duration::from_millis(PING_TIMEOUT_MS), tokio::net::lookup_host((host, port))).await;
+    let Some(target) = lookup.ok().and_then(|r| r.ok()).and_then(|mut a| a.find(|a| a.is_ipv4())) else {
+        return Ok(None);
+    };
+    let mut probes = Vec::with_capacity(PING_PROBES);
+    for _ in 0..PING_PROBES {
+        let took = probe(from, target).await;
+        if guard && took.is_some_and(|us| us < TOO_FAST_US) {
+            return Err(());
+        }
+        probes.push(took);
     }
-    Some((elapsed.as_millis() as u32).max(1))
+    Ok(ping_from_probes(&probes))
+}
+
+/// Pings every location (id, host, port) from outside the tunnel, in
+/// milliseconds; `None` for one that didn't answer.
+///
+/// When the tunnel takes all traffic (`through_tun`), the probes leave from
+/// the router's network card. `Err` when that can't be done right now (no
+/// router known, or the probes still ended up inside the tunnel): a wrong
+/// ping is worse than none, and the app keeps showing the last good ones as
+/// old instead.
+pub async fn locations_outside_tunnel(
+    router: Option<Ipv4Addr>,
+    targets: Vec<(String, String, u16)>,
+    through_tun: bool,
+) -> Result<HashMap<String, Option<u32>>, String> {
+    let mut from = Origin { local: None, index: None };
+    if let Some((local, index)) = router.and_then(outside_address) {
+        from = Origin { local: Some(local), index };
+    } else if through_tun {
+        // The router known from before may be another network's: look again.
+        let found = tokio::task::spawn_blocking(gateway).await.ok().flatten();
+        match found.and_then(outside_address) {
+            Some((local, index)) => from = Origin { local: Some(local), index },
+            None => return Err("can't find the network outside the VPN right now".into()),
+        }
+    }
+    let canary = tokio::spawn(probe(from, std::net::SocketAddr::V4(cakevpn_proto::NOWHERE)));
+    let tasks: Vec<_> = targets
+        .into_iter()
+        .map(|(id, host, port)| tokio::spawn(async move { (id, ping_location(from, &host, port, through_tun).await) }))
+        .collect();
+    let mut pings = HashMap::new();
+    let mut inside = false;
+    for task in tasks {
+        if let Ok((id, ms)) = task.await {
+            match ms {
+                Ok(ms) => {
+                    pings.insert(id, ms);
+                }
+                Err(()) => inside = true,
+            }
+        }
+    }
+    if through_tun && (inside || canary.await.ok().flatten().is_some()) {
+        return Err("the pings were answered inside the VPN".into());
+    }
+    Ok(pings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tunnels_own_addresses_are_never_outside() {
+        assert!(in_tunnel_range(Ipv4Addr::new(172, 19, 0, 1)));
+        assert!(in_tunnel_range(Ipv4Addr::new(172, 19, 0, 2)));
+        assert!(!in_tunnel_range(Ipv4Addr::new(172, 19, 0, 9)));
+        assert!(!in_tunnel_range(Ipv4Addr::new(192, 168, 1, 23)));
+    }
+
+    #[tokio::test]
+    async fn a_location_that_doesnt_answer_has_no_ping() {
+        // Nothing listens on this port, so every probe fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let pings = locations_outside_tunnel(None, vec![("x".into(), "127.0.0.1".into(), port)], false).await.unwrap();
+        assert_eq!(pings["x"], None);
+    }
+
+    #[tokio::test]
+    async fn answers_from_inside_this_computer_are_refused_while_the_tunnel_is_up() {
+        // A listener on this computer stands in for sing-box answering inside the tunnel.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+        let from = Origin { local: None, index: None };
+        assert_eq!(ping_location(from, "127.0.0.1", port, true).await, Err(()));
+        // With the tunnel down the same answer is a real (if tiny) ping.
+        assert_eq!(ping_location(from, "127.0.0.1", port, false).await, Ok(Some(1)));
+    }
 }

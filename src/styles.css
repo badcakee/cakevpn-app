@@ -487,6 +487,28 @@ html.idle .shortcut kbd.recording {
   margin: 8px auto 0;
 }
 
+/* The speed test can't tell how far along it is (reaching the server can
+   take a while), so its bar only shows that it is working: a part of it
+   that keeps sliding across. The text above says download or upload. */
+#speedtest-track i {
+  width: 35%;
+  transition: none;
+  animation: working 1.3s ease-in-out infinite;
+}
+
+html.idle #speedtest-track i {
+  animation-play-state: paused;
+}
+
+@keyframes working {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+
 .updates .progress-track {
   margin: 0 0 10px;
 }
@@ -624,6 +646,12 @@ html.idle .shortcut kbd.recording {
 
 .ping:empty {
   display: none;
+}
+
+/* A ping measured a while ago (or on the last run): still a hint, not today's number. */
+.ping.old,
+.pin-label .old {
+  opacity: 0.45;
 }
 
 /* ---------- settings ---------- */
@@ -1188,6 +1216,13 @@ label.row {
   background: var(--line);
   font-size: 13px;
   overflow-wrap: anywhere;
+}
+
+.chip-more {
+  margin-left: 4px;
+  font-size: 0.8em;
+  opacity: 0.6;
+  cursor: help;
 }
 
 .chip button {

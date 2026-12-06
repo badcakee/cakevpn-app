@@ -42,6 +42,12 @@ pub struct Location {
     /// Where the server is, for the map. Empty when the panel doesn't say.
     #[serde(default)]
     pub city: String,
+    /// The server's place on the map in degrees, when the panel sends it;
+    /// otherwise the map goes by `city`, or by the country.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
     pub online: bool,
     pub load: Option<Load>,
     /// Kept out of what the window sees; only the tunnel needs it.

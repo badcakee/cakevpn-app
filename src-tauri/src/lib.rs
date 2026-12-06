@@ -1087,9 +1087,17 @@ async fn windows_helper_problem() -> HelperProblem {
     }
 }
 
-/// Measures how far each location is, in milliseconds. While the tunnel is
-/// down the app connects to them itself. While it is up, everything the app
-/// sends goes through the tunnel, so the helper measures outside it instead.
+/// Measures how far each location is, in milliseconds (`None`: it didn't
+/// answer). While the tunnel is down the app connects to them itself. While
+/// it is up, everything the app sends goes through the tunnel, so the helper
+/// measures outside it instead.
+///
+/// An error means nothing could be measured right now, which is different
+/// from a location not answering: the window then keeps the last pings and
+/// shows them as old. While the tunnel may still be up (connecting, or the
+/// helper not answering), the app's own connections would go into it and be
+/// answered by sing-box on this computer: the same few milliseconds for
+/// every location.
 #[tauri::command]
 async fn ping_locations(state: State<'_, AppState>) -> Result<HashMap<String, Option<u32>>, String> {
     let targets: Vec<(String, String, u16)> = state
@@ -1104,45 +1112,27 @@ async fn ping_locations(state: State<'_, AppState>) -> Result<HashMap<String, Op
                 .collect()
         })
         .unwrap_or_default();
-    if let Ok(r) = helper::ask(Request::Status).await {
-        match r.status.state {
-            TunnelState::Connected => {
-                let targets = targets.into_iter().map(|(id, host, port)| PingTarget { id, host, port }).collect();
-                let pings = helper::ask(Request::Ping { targets }).await?.pings.unwrap_or_default();
-                remember_pings(&state, &pings).await;
-                return Ok(pings);
+    let pings = match helper::ask(Request::Status).await.map(|r| r.status.state) {
+        Ok(TunnelState::Connected) => {
+            let targets = targets.into_iter().map(|(id, host, port)| PingTarget { id, host, port }).collect();
+            let answer = helper::ask(Request::Ping { targets }).await?;
+            match (answer.ok, answer.pings) {
+                (true, Some(pings)) => pings,
+                (_, _) => return Err(answer.error.unwrap_or_else(|| "the helper didn't measure".into())),
             }
-            // Routes are changing; a measurement now would mean nothing.
-            TunnelState::Connecting => return Ok(HashMap::new()),
-            _ => {}
         }
-    }
-    // All locations at once, each twice, keeping the faster: a lost packet
-    // (a resent connection request) would otherwise show a near location
-    // as a second away.
-    let mut measuring = tokio::task::JoinSet::new();
-    for (id, host, port) in targets {
-        measuring.spawn(async move {
-            let first = netinfo::tcp_ping(&host, port).await;
-            let second = netinfo::tcp_ping(&host, port).await;
-            let best = match (first, second) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            (id, best)
-        });
-    }
-    let mut pings = HashMap::new();
-    while let Some(done) = measuring.join_next().await {
-        if let Ok((id, ms)) = done {
-            pings.insert(id, ms);
-        }
-    }
+        Ok(TunnelState::Connecting) => return Err("the VPN is connecting".into()),
+        // Disconnected or failed: sing-box is stopped, the routes are the
+        // computer's own. A helper that doesn't answer can't say; the check
+        // in netinfo notices a tunnel it left behind.
+        _ => netinfo::ping_locations(targets).await?,
+    };
     remember_pings(&state, &pings).await;
     Ok(pings)
 }
 
-/// Keeps the newest answer per location; one that didn't answer keeps its last.
+/// Keeps the newest answer per location; one that didn't answer keeps its
+/// last here, where it only sets how slow the VPN may get before a warning.
 async fn remember_pings(state: &AppState, pings: &HashMap<String, Option<u32>>) {
     let mut known = state.pings.lock().await;
     for (id, ms) in pings {
@@ -1202,6 +1192,12 @@ fn update_progress(state: State<'_, AppState>) -> UpdateProgress {
 #[tauri::command]
 async fn current_network() -> netinfo::CurrentNetwork {
     tokio::task::spawn_blocking(netinfo::current_network).await.unwrap_or_default()
+}
+
+/// Which network the computer is on (its router), or null; see `netinfo::router_id`.
+#[tauri::command]
+async fn network_id() -> Option<String> {
+    tokio::task::spawn_blocking(netinfo::router_id).await.ok().flatten()
 }
 
 /// A desktop notification.
@@ -1292,6 +1288,7 @@ pub fn run() {
             install_helper,
             helper_problem,
             ping_locations,
+            network_id,
             settings_info,
             set_autostart,
             create_invite,

@@ -80,12 +80,14 @@ pub fn config(s: &Settings) -> Value {
     }
     // On Android, apps skip the VPN by being left out of the VPN itself.
     if !p.bypass_apps.is_empty() && !device {
-        let apps = json!({ "process_name": p.bypass_apps });
+        let apps = json!({ "process_path_regex": app_patterns(&p.bypass_apps, THIS_OS) });
         rules.push(straight_out(vec![apps.clone()], device));
         if p.ipv6 {
-            dns_rules.push(no_ipv6_answers(apps));
+            dns_rules.push(no_ipv6_answers(apps.clone()));
         }
-        dns_rules.push(json!({ "process_name": p.bypass_apps, "server": "local" }));
+        let mut lookups = apps;
+        lookups["server"] = json!("local");
+        dns_rules.push(lookups);
     }
 
     // Ad blocking: ad names don't resolve, and connections that still name
@@ -200,6 +202,64 @@ pub fn config(s: &Settings) -> Value {
     })
 }
 
+/// The kind of computer the helper runs on, for how its programs are named.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Os {
+    Windows,
+    Mac,
+    Other,
+}
+
+const THIS_OS: Os = if cfg!(windows) {
+    Os::Windows
+} else if cfg!(target_os = "macos") {
+    Os::Mac
+} else {
+    Os::Other
+};
+
+/// The skipped apps as patterns for the program's full path.
+///
+/// sing-box's `process_name` must match the program's file name exactly,
+/// capitals included, so "discord.exe" never matched Discord.exe, and a Mac
+/// app's name ("Steam") isn't its program's (steam_osx). So: any case; on
+/// Windows with or without ".exe"; on a Mac everything inside "Steam.app"
+/// (an app's helper programs, which do much of its networking, live there
+/// too) or a program called that.
+fn app_patterns(apps: &[String], os: Os) -> Vec<String> {
+    fn without_suffix<'a>(name: &'a str, suffix: &str) -> &'a str {
+        let cut = name.len().saturating_sub(suffix.len());
+        match name.get(cut..) {
+            Some(end) if cut > 0 && end.eq_ignore_ascii_case(suffix) => &name[..cut],
+            _ => name,
+        }
+    }
+    apps.iter()
+        .map(|app| {
+            let name = app.trim();
+            match os {
+                Os::Windows => format!(r"(?i)[\\/]{}(\.exe)?$", escape(without_suffix(name, ".exe"))),
+                Os::Mac => format!(r"(?i)/{}(\.app/|$)", escape(without_suffix(name, ".app"))),
+                Os::Other => format!(r"(?i)/{}$", escape(name)),
+            }
+        })
+        .collect()
+}
+
+/// An app name, letter for letter, inside a pattern. App names hold only
+/// letters, digits, spaces and ._-+() (see `is_app_name`); of those only
+/// . + ( and ) mean something in a pattern.
+fn escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for c in name.chars() {
+        if ".+()".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Matches while the computer's own network (outside the VPN) has no public
 /// IPv6 address. sing-box follows that network as it changes; it can on
 /// Windows, macOS and Linux, but not as the plain program it is on Android.
@@ -308,9 +368,27 @@ mod tests {
         let rules = c["route"]["rules"].as_array().unwrap();
         let direct = |key: &str, value: Value| rules.iter().any(|r| r["outbound"] == "direct" && r["rules"][0][key] == value);
         assert!(direct("domain_suffix", json!(["mybank.com"])));
-        assert!(direct("process_name", json!(["steam.exe"])));
+        assert!(direct("process_path_regex", json!(app_patterns(&["steam.exe".into()], THIS_OS))));
         assert_eq!(c["route"]["find_process"], true);
         assert!(c["dns"]["rules"].as_array().unwrap().iter().any(|r| r["domain_suffix"] == json!(["mybank.com"]) && r["server"] == "local"));
+    }
+
+    /// What the patterns match was checked with Go's regexp (sing-box's
+    /// own) against real program paths; these pin the patterns down.
+    #[test]
+    fn skipped_apps_match_whatever_the_case() {
+        let win = |app: &str| app_patterns(&[app.to_string()], Os::Windows).remove(0);
+        for typed in ["discord.exe", "discord", "DISCORD.EXE"] {
+            assert_eq!(win(typed).to_lowercase(), r"(?i)[\\/]discord(\.exe)?$", "{typed}");
+        }
+        assert_eq!(win("Microsoft Teams (work).exe"), r"(?i)[\\/]Microsoft Teams \(work\)(\.exe)?$");
+        assert_eq!(win("C++ app+.exe"), r"(?i)[\\/]C\+\+ app\+(\.exe)?$");
+        assert_eq!(win(".exe"), r"(?i)[\\/]\.exe(\.exe)?$", "nothing left to cut");
+
+        let mac = |app: &str| app_patterns(&[app.to_string()], Os::Mac).remove(0);
+        assert_eq!(mac("Steam"), r"(?i)/Steam(\.app/|$)");
+        assert_eq!(mac("Discord.app"), r"(?i)/Discord(\.app/|$)");
+        assert_eq!(app_patterns(&["firefox".into()], Os::Other), vec![r"(?i)/firefox$".to_string()]);
     }
 
     /// Minecraft connects to an address and names no site.
@@ -346,7 +424,7 @@ mod tests {
         // Lookups: no IPv6 answers for skipped names, before they go to the
         // computer's own DNS (the first rule that matches decides).
         let dns = c["dns"]["rules"].as_array().unwrap();
-        for (key, value) in [("domain_suffix", json!(["youtube.com"])), ("process_name", json!(["steam.exe"]))] {
+        for (key, value) in [("domain_suffix", json!(["youtube.com"])), ("process_path_regex", json!(app_patterns(&["steam.exe".into()], THIS_OS)))] {
             let blank = dns.iter().position(|r| r["action"] == "predefined" && r["rules"][0][key] == value).expect("no IPv6 rule");
             let parts = &dns[blank]["rules"];
             assert_eq!(parts[1]["query_type"], json!(["AAAA"]));
@@ -412,7 +490,7 @@ mod tests {
         assert_eq!(c["route"]["find_process"], false);
         assert_eq!(c["dns"]["servers"][1]["type"], "udp");
         let rules = c["route"]["rules"].as_array().unwrap();
-        assert!(!rules.iter().any(|r| r.get("process_name").is_some()), "Android leaves skipped apps out of the VPN instead");
+        assert!(!c.to_string().contains("process_"), "Android leaves skipped apps out of the VPN instead");
         assert!(rules.iter().any(|r| r["action"] == "hijack-dns"));
     }
 

@@ -40,7 +40,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// 14: skipped websites and apps keep working on a network without IPv6
 ///     when the plan has IPv6 (they get IPv4 addresses only, and anything
 ///     still going to an IPv6 address uses the VPN).
-pub const HELPER_REVISION: u32 = 14;
+/// 15: pings to the locations while connected can no longer be answered by
+///     the tunnel itself (they showed the same few milliseconds for every
+///     location), take the middle of three tries, and give up after a
+///     second; a crash while listing network cards can't stop the helper;
+///     skipped apps match whatever the letters' case, and on a Mac the whole
+///     app (its helper programs too); the status says when the helper started.
+pub const HELPER_REVISION: u32 = 15;
 
 /// The oldest helper the app still works with. Revision 9 only adds
 /// silent updates on Windows, where the installer updates the helper anyway,
@@ -51,7 +57,9 @@ pub const HELPER_REVISION: u32 = 14;
 /// over every 30 seconds), so a Mac runs "Set up" once more for it. 13 is
 /// not: its fixes are for Windows, where the installer updates the helper.
 /// Nor 14: a Mac with skipped websites and IPv6 is offered "Set up" in
-/// those settings instead.
+/// those settings instead. Nor 15: a Mac with skipped apps is offered
+/// "Set up" there; with an older helper, pings while connected can still
+/// come out wrong after a change of network, not worth a password prompt.
 pub const MIN_HELPER_REVISION: u32 = 12;
 
 /// Most locations one ping request can name.
@@ -176,6 +184,35 @@ pub struct PingTarget {
     pub port: u16,
 }
 
+/// Each location is measured this many times in a row, and the middle answer
+/// counts: one resent packet or busy moment then doesn't decide its ping.
+pub const PING_PROBES: usize = 3;
+
+/// A probe that takes longer than this got no answer. It never becomes a
+/// number: a location that doesn't answer shows "—", not "3000 ms".
+pub const PING_TIMEOUT_MS: u64 = 1000;
+
+/// An address that exists nowhere on the internet (TEST-NET-1, RFC 5737).
+/// Outside the VPN a connection to it never succeeds; inside the VPN,
+/// sing-box accepts every connection itself before it even tries to reach
+/// the place. So when this one "connects", the probes went into the tunnel
+/// and the times measured there are the computer's own, not the locations'.
+pub const NOWHERE: std::net::SocketAddrV4 = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 9);
+
+/// A location's ping from its probes, each the round trip in microseconds or
+/// `None` without an answer: the middle of the answers when most probes got
+/// one, otherwise `None` (it didn't answer).
+pub fn ping_from_probes(probes: &[Option<u64>]) -> Option<u32> {
+    let mut answered: Vec<u64> = probes.iter().flatten().copied().collect();
+    if answered.is_empty() || answered.len() * 2 <= probes.len() {
+        return None;
+    }
+    answered.sort_unstable();
+    // With two answers the faster one: the slower was likely a resend.
+    let middle = answered[(answered.len() - 1) / 2];
+    Some(middle.div_ceil(1000).max(1) as u32)
+}
+
 impl PingTarget {
     /// The same kind of check as for connect details: nothing but plain values.
     pub fn validate(&self) -> Result<(), String> {
@@ -258,6 +295,12 @@ pub struct Status {
     /// Bytes through the tunnel since it came up.
     pub up_bytes: u64,
     pub down_bytes: u64,
+    /// Seconds since 1970 when the helper itself started (revision 15 and
+    /// newer). When it changes, the helper started over (it crashed, or
+    /// Windows restarted the service) and the tunnel it had is gone without
+    /// anyone asking: that is a drop, not a Disconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_started: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -291,6 +334,17 @@ mod tests {
             bypass_domains: vec![],
             bypass_apps: vec![],
         }
+    }
+
+    #[test]
+    fn ping_is_the_middle_answer() {
+        assert_eq!(ping_from_probes(&[Some(25_400), Some(24_100), Some(341_000)]), Some(26));
+        assert_eq!(ping_from_probes(&[Some(133_000), None, Some(990_000)]), Some(133));
+        // Most probes unanswered: the location didn't answer, whatever the one number says.
+        assert_eq!(ping_from_probes(&[None, Some(4_000), None]), None);
+        assert_eq!(ping_from_probes(&[None, None, None]), None);
+        assert_eq!(ping_from_probes(&[]), None);
+        assert_eq!(ping_from_probes(&[Some(300), Some(200), Some(400)]), Some(1));
     }
 
     #[test]

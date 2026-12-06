@@ -19,6 +19,9 @@ export interface Location {
   country: string;
   /** Where the server is, for the map; empty when the panel doesn't say. */
   city?: string;
+  /** The server's place in degrees, when the panel sends it. */
+  lat?: number;
+  lon?: number;
   online: boolean;
   load: Load | null;
   /** The speed test can run against this location. */
@@ -127,6 +130,8 @@ export interface Status {
   upBytes: number;
   downBytes: number;
   quality?: Quality;
+  /** When the background service itself started (seconds since 1970); from revision 15. */
+  helperStarted?: number;
 }
 
 export interface Overview {
@@ -184,6 +189,8 @@ export const backend = {
   usageHistory: () => invoke<DayUsage[]>("usage_history"),
   /** Whether this computer is on a Wi-Fi, and its name when the system says. */
   currentNetwork: () => invoke<{ onWifi: boolean; name: string | null }>("current_network"),
+  /** The router of the network this computer is on, to tell networks apart; null when unknown. */
+  networkId: () => invoke<string | null>("network_id"),
   /** A desktop notification. */
   notify: (title: string, body: string) => invoke<void>("notify", { title, body }),
   /** The keyboard shortcut that turns the VPN on and off ("Control+Alt+Shift+V"), or null for none. */

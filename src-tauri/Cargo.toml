@@ -34,6 +34,9 @@ tauri-plugin-updater = "2"
 tauri-plugin-global-shortcut = "2"
 keyring = "3"
 tauri-plugin-single-instance = "2"
+# Tells which network the computer is on (its router), so pings measured on
+# another network aren't shown as if they were this one's.
+netdev = { version = "0.46", default-features = false, features = ["gateway"] }
 
 # Android: the tunnel runs inside the app (see src/phone.rs).
 [target.'cfg(target_os = "android")'.dependencies]

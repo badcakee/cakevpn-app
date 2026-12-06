@@ -3,6 +3,7 @@ import { Account, Announcement, asApiError, backend, ConnectOptions, DayUsage, L
 import { LANGUAGES, locale, pickLanguage, setLanguage, t, watch } from "./i18n";
 import { attachMap, drawMap, mapHtml, markCountries, setPlaces, showPlace } from "./map";
 import { placeOf } from "./places";
+import { companionsOf, withCompanions } from "./skip";
 
 // ---------- state ----------
 
@@ -29,14 +30,41 @@ const saved = {
   },
 };
 
-/** The pings measured last time, so they are there when the app opens with the VPN already on. */
-function savedPings(): Record<string, number | null> {
+/**
+ * One location's ping as measured: milliseconds, or null when it didn't
+ * answer; when (ms since 1970); and on which network (its router, "" when
+ * unknown), since another network has other pings.
+ */
+type PingReading = { ms: number | null; at: number; network: string };
+
+/** A ping older than this is shown faded and doesn't choose "Best location". */
+const PING_FRESH_FOR = 2 * 60_000;
+
+/**
+ * The pings measured last time, so the list isn't empty when the app opens;
+ * they show as old until measured again. Bare numbers from before 1.9.4 are
+ * dropped: they may have been measured inside the tunnel.
+ */
+function savedPings(): Record<string, PingReading> {
+  const pings: Record<string, PingReading> = {};
   try {
-    const pings = JSON.parse(saved.get("pings") || "{}");
-    return pings && typeof pings === "object" ? pings : {};
+    const all = JSON.parse(saved.get("pings") || "{}");
+    for (const [id, r] of Object.entries(all && typeof all === "object" ? all : {})) {
+      const reading = r as PingReading;
+      if (
+        reading &&
+        typeof reading === "object" &&
+        typeof reading.at === "number" &&
+        typeof reading.network === "string" &&
+        (reading.ms === null || typeof reading.ms === "number")
+      ) {
+        pings[id] = { ms: reading.ms, at: reading.at, network: reading.network };
+      }
+    }
   } catch {
-    return {};
+    /* nothing saved that can be used */
   }
+  return pings;
 }
 
 function savedList(key: string): string[] {
@@ -57,6 +85,8 @@ const state = {
   account: null as Account | null,
   overview: null as Overview | null,
   pings: savedPings(),
+  /** The location "Best location" stands for now; it only changes for one that is clearly closer. */
+  bestId: saved.get("bestLocation") || "",
   /** How far the update download is, 0 to 1; null while the size isn't known. */
   updateProgress: null as number | null,
   /** "best" or a location id; remembered between runs. */
@@ -159,6 +189,8 @@ const state = {
   expectedUntil: 0,
   /** The connection dropped by itself, and CakeVPN is bringing it back. */
   dropped: false,
+  /** When the background service last said it started (see Status.helperStarted). */
+  helperStarted: 0,
   lastConnectedId: "",
   /** When CakeVPN reconnected by itself lately, to stop after a few tries. */
   reconnects: [] as number[],
@@ -255,10 +287,10 @@ let speedDrawnAt = 0;
 const SPEED_GLIDE_MS = 800;
 const SPEED_FRAME_MS = 50;
 
-/** Only while the window is in front: covered by another app or in the tray, nothing is drawn. */
+/** Only while the window can be seen: covered, minimized or in the tray, nothing is drawn. */
 function drawSpeed() {
   const el = $("#speed");
-  if (!el || !windowInFront()) return;
+  if (!el || !windowVisible()) return;
   const html = tunnelState() === "connected" ? `↓ ${formatRate(shownSpeed.down)}<br>↑ ${formatRate(shownSpeed.up)}` : "—";
   if (written.get(el) === html) return;
   written.set(el, html);
@@ -270,7 +302,7 @@ function speedStep(now: number) {
   const eased = 1 - Math.pow(1 - t, 3);
   shownSpeed.up = speedFrom.up + (speedTo.up - speedFrom.up) * eased;
   shownSpeed.down = speedFrom.down + (speedTo.down - speedFrom.down) * eased;
-  const looking = windowInFront() && state.screen === "home";
+  const looking = windowVisible() && state.screen === "home";
   if (t >= 1 || !looking) {
     // Done, or nobody looks any more: straight to the reading.
     Object.assign(shownSpeed, speedTo);
@@ -285,9 +317,9 @@ function speedStep(now: number) {
   requestAnimationFrame(speedStep);
 }
 
-/** Shows a new speed reading, gliding to it while someone is looking. */
+/** Shows a new speed reading, gliding to it while the window can be seen. */
 function showSpeed(target: { up: number; down: number }) {
-  if (!windowInFront() || state.screen !== "home") {
+  if (!windowVisible() || state.screen !== "home") {
     Object.assign(shownSpeed, target);
     speedTo = { ...target };
     speedMoving = false;
@@ -332,8 +364,36 @@ function invitesOn(account: Account | null): boolean {
 }
 
 /** Lower is better: the closest location wins. One that wasn't measured comes after those that were. */
-function score(loc: Location): number {
-  return state.pings[loc.id] ?? 100_000;
+/** A location's ping when it was measured lately and answered; otherwise null. */
+function freshPing(loc: Location): number | null {
+  const r = state.pings[loc.id];
+  return r && r.ms != null && Date.now() - r.at < PING_FRESH_FOR ? r.ms : null;
+}
+
+/** A location's last answered ping, however old; null when it has none. */
+function lastPing(loc: Location): number | null {
+  return state.pings[loc.id]?.ms ?? null;
+}
+
+/**
+ * Locations closest first by `ping`, those without one last (in the list's
+ * order). A location at high load only comes before the others when every
+ * one of them is that busy.
+ */
+function closestFirst(locations: Location[], ping: (l: Location) => number | null = freshPing): Location[] {
+  const calm = locations.filter((l) => !overloaded(l));
+  const pool = calm.length ? calm : locations;
+  const far = Number.MAX_SAFE_INTEGER;
+  return [...pool].sort((a, b) => (ping(a) ?? far) - (ping(b) ?? far));
+}
+
+/**
+ * Whether a ping of `next` is enough of a gain over `now` to change
+ * locations: at least 15 ms and at least 20% less. Two locations that are
+ * about as close then don't trade places with each small change.
+ */
+function clearlyCloser(next: number, now: number): boolean {
+  return now - next >= 15 && next <= now * 0.8;
 }
 
 /** From this load (in percent) on, the server calls a location's load high. */
@@ -344,24 +404,39 @@ function overloaded(loc: Location | undefined): boolean {
 }
 
 /**
- * The best location is the closest one: the lowest ping. Load doesn't
- * count; a busy location is only left when it actually gets slow (see
- * leaveTroubledLocation). Sorting keeps the list's order for equal or
- * unmeasured pings.
+ * The best location: the online one with the lowest fresh ping that isn't
+ * at high load (see closestFirst). It stays the same until another one is
+ * clearly closer, so it doesn't jump between two that are about as close,
+ * and old pings (from before, or another network) never decide.
  */
 function bestLocation(): Location | undefined {
-  return (state.account?.locations ?? []).filter((l) => l.online).sort((a, b) => score(a) - score(b))[0];
+  const online = (state.account?.locations ?? []).filter((l) => l.online);
+  const ranked = closestFirst(online);
+  let best = ranked[0];
+  const current = ranked.find((l) => l.id === state.bestId);
+  if (best && current && current !== best) {
+    const now = freshPing(current);
+    const next = freshPing(best);
+    const stay = now == null ? next == null : next == null || !clearlyCloser(next, now);
+    if (stay) best = current;
+  }
+  if (best && best.id !== state.bestId) {
+    state.bestId = best.id;
+    saved.set("bestLocation", best.id);
+  }
+  return best;
 }
 
 /**
- * Where to go when `from` is in trouble: the closest other location that
- * answers pings. After a slowdown from high load, not to another busy one.
+ * Where to go when `from` is in trouble: of the other locations that
+ * answered their last ping, the closest one not at high load (as for
+ * "Best location"). Fresh pings first; while CakeVPN sits in the tray
+ * nothing is measured, so then the last ones decide.
  */
-function otherLocation(from: Location, kind: Trouble): Location | undefined {
-  return (state.account?.locations ?? [])
-    .filter((l) => l.online && l.id !== from.id && state.pings[l.id] != null)
-    .filter((l) => kind !== "slow" || !overloaded(l))
-    .sort((a, b) => score(a) - score(b))[0];
+function otherLocation(from: Location): Location | undefined {
+  const answering = (state.account?.locations ?? []).filter((l) => l.online && l.id !== from.id && state.pings[l.id]?.ms != null);
+  const fresh = answering.filter((l) => freshPing(l) != null);
+  return fresh.length ? closestFirst(fresh)[0] : closestFirst(answering, lastPing)[0];
 }
 
 /** The location on the home screen: the one the VPN is connected to, otherwise the chosen one. */
@@ -627,10 +702,24 @@ function loadBadge(l: Location): string {
     </span>`;
 }
 
-/** "18 ms", or "" when the location wasn't measured. */
+/** "18 ms"; "—" when it didn't answer; "" when it wasn't measured. */
 function pingText(l: Location): string {
-  const ping = state.pings[l.id];
-  return ping != null ? `${ping} ms` : "";
+  const r = state.pings[l.id];
+  if (!r) return "";
+  return r.ms != null ? `${r.ms} ms` : "—";
+}
+
+/** The ping shown is an old one (see PING_FRESH_FOR): it is drawn faded. */
+function pingIsOld(l: Location): boolean {
+  const r = state.pings[l.id];
+  return !!r && Date.now() - r.at >= PING_FRESH_FOR;
+}
+
+function pingTitle(l: Location): string {
+  const r = state.pings[l.id];
+  if (!r) return "";
+  if (pingIsOld(l)) return t("Measured a while ago");
+  return r.ms == null ? t("Didn't answer") : "";
 }
 
 function locationRow(l: Location, selected: boolean, best = false): string {
@@ -642,7 +731,7 @@ function locationRow(l: Location, selected: boolean, best = false): string {
       <span class="loc-name">${esc(best ? "Best location" : l.name)}<small>${
         live ? `<span class="live-note">Connected</span>` : esc(best ? l.name : (city ?? ""))
       }</small></span>
-      <span class="loc-meta">${loadBadge(l)}<span class="ping">${pingText(l)}</span></span>
+      <span class="loc-meta">${loadBadge(l)}<span class="ping${pingIsOld(l) ? " old" : ""}" title="${esc(pingTitle(l))}">${pingText(l)}</span></span>
     </button>`;
 }
 
@@ -673,16 +762,18 @@ function pinsHtml(): string {
       const isShown = l.id === shown?.id;
       const ping = pingText(l);
       const classes = ["pin", isShown ? "chosen" : "", l.id === connected ? "connected" : "", l.online ? "" : "offline"].join(" ");
-      // The country, then the city and the ping under it.
-      const where = [place.city, ping].filter(Boolean).join(" · ");
+      // The country, then the city (when known) and the ping under it.
+      const where = `${esc(place.city ?? "")}${place.city && ping ? " · " : ""}${
+        ping ? `<tspan class="${pingIsOld(l) ? "old" : ""}">${esc(ping)}</tspan>` : ""
+      }`;
       const label =
         nameAll || isShown
           ? `<text class="pin-label" text-anchor="start">
               <tspan x="12" y="-1">${esc(l.name)}</tspan>
-              <tspan class="pin-where" x="12" y="13">${esc(where)}</tspan>
+              <tspan class="pin-where" x="12" y="13">${where}</tspan>
             </text>`
           : "";
-      const note = `${l.name} (${place.city})${ping ? ` · ${ping}` : ""}${l.load ? ` · ${t("Load {n}%", { n: l.load.percent })}` : ""}${l.online ? "" : ` · ${t("offline")}`}`;
+      const note = `${l.name}${place.city ? ` (${place.city})` : ""}${ping ? ` · ${ping}` : ""}${l.load ? ` · ${t("Load {n}%", { n: l.load.percent })}` : ""}${l.online ? "" : ` · ${t("offline")}`}`;
       return `<g class="${classes}" data-loc="${esc(l.id)}" data-x="${place.x.toFixed(2)}" data-y="${place.y.toFixed(2)}">
         <title>${esc(note)}</title>
         <circle class="pin-pulse" r="7"></circle>
@@ -1086,7 +1177,13 @@ function publicWifiCard(here: string, trusted: string[], net: typeof state.netwo
           here && !trusted.includes(here)
             ? `<button class="outline small-btn" id="trust-here">${esc(t("Trust {wifi}", { wifi: here }))}</button>`
             : net?.onWifi && !here
-              ? `<span class="muted small">This Mac doesn't tell apps the Wi-Fi's name, so every Wi-Fi counts as public.</span>`
+              ? `<span class="muted small">${
+                  isWindows
+                    ? "Windows only tells apps the Wi-Fi's name when Location is on: Settings › Privacy & security › Location › Let desktop apps access your location."
+                    : isMac
+                      ? "This Mac doesn't tell apps the Wi-Fi's name, so every Wi-Fi counts as public."
+                      : ""
+                }</span>`
               : ""
         }
       </div>
@@ -1149,6 +1246,8 @@ function skipTab(): string {
 const SKIPS_EVERYWHERE = 10;
 /** The one whose skipped websites open on a network without IPv6 when the plan has IPv6 (revision 14). */
 const SKIPS_WITHOUT_IPV6 = 14;
+/** The one that finds skipped apps by their name, whatever the case, and a Mac app with its helpers (revision 15). */
+const SKIPS_APPS_BY_NAME = 15;
 
 /**
  * A Mac's background service only changes when "Set up" runs again (it asks
@@ -1157,13 +1256,17 @@ const SKIPS_WITHOUT_IPV6 = 14;
  * a network without IPv6. Windows updates it with the app, and Android has none.
  */
 function skipSetupNotice(): string {
-  const revision = state.overview?.status?.revision ?? SKIPS_WITHOUT_IPV6;
-  if (!isMac || isAndroid || !state.options.bypassDomains.length) return "";
+  const revision = state.overview?.status?.revision ?? SKIPS_APPS_BY_NAME;
+  if (!isMac || isAndroid) return "";
+  const sites = state.options.bypassDomains.length > 0;
+  const apps = state.options.bypassApps.length > 0;
   let text: string;
-  if (revision < SKIPS_EVERYWHERE) {
+  if (sites && revision < SKIPS_EVERYWHERE) {
     text = "Websites here skip the VPN in browsers. To make them skip it in games and other apps too, set up CakeVPN's background service again. Your Mac asks for your password once.";
-  } else if (revision < SKIPS_WITHOUT_IPV6 && state.account?.ips?.ipv6) {
+  } else if (sites && revision < SKIPS_WITHOUT_IPV6 && state.account?.ips?.ipv6) {
     text = "Some websites here may not open on a network without IPv6. To fix it, set up CakeVPN's background service again. Your Mac asks for your password once.";
+  } else if (apps && revision < SKIPS_APPS_BY_NAME) {
+    text = "Apps here may still use the VPN. To make them skip it, set up CakeVPN's background service again. Your Mac asks for your password once.";
   } else {
     return "";
   }
@@ -1716,12 +1819,19 @@ function removeSkipped(kind: "domain" | "app", value: string) {
 
 function skipListHtml(kind: "domain" | "app", list: string[]): string {
   if (!list.length) return "";
-  return `<div class="skip-list">${list
-    .map(
-      (value) =>
-        `<span class="chip">${kind === "app" ? "▣ " : ""}${esc(value)}<button class="skip-remove" data-kind="${kind}" data-value="${esc(value)}" title="Remove" aria-label="Remove ${esc(value)}">×</button></span>`,
-    )
-    .join("")}</div>`;
+  const chips = list
+    .map((value) => {
+      const extra = kind === "domain" ? companionsOf(value) : [];
+      const more = extra.length ? `<small class="chip-more" title="${esc(extra.join(", "))}">+${extra.length}</small>` : "";
+      return `<span class="chip">${kind === "app" ? "▣ " : ""}${esc(value)}${more}<button class="skip-remove" data-kind="${kind}" data-value="${esc(value)}" title="Remove" aria-label="Remove ${esc(value)}">×</button></span>`;
+    })
+    .join("");
+  const related = kind === "domain" && list.some((d) => companionsOf(d).length);
+  return `<div class="skip-list">${chips}</div>${
+    related
+      ? `<p class="muted small">Sites marked +N also load from other addresses (like YouTube's videos); those skip the VPN with them.</p>`
+      : ""
+  }`;
 }
 
 /** Connects again to the same location, so new settings take effect. */
@@ -1975,8 +2085,10 @@ function expectChange() {
 /**
  * Notices the tunnel dropping by itself, says so, and brings it back when
  * "Reconnect by itself" is on (at most 3 times in 5 minutes).
+ * `helperRestarted`: the background service started over since the last
+ * check (it crashed, or Windows restarted it), taking the tunnel with it.
  */
-function watchConnection(before: string, after: string) {
+function watchConnection(before: string, after: string, helperRestarted: boolean) {
   if (after === "connected") {
     if (state.overview?.locationId) state.lastConnectedId = state.overview.locationId;
     // Connected after all: an error from an earlier try is over.
@@ -1993,8 +2105,9 @@ function watchConnection(before: string, after: string) {
   if (state.overview?.stoppedOutside) return;
   // The service only says "disconnected" when it was asked to turn the VPN
   // off. That is never a drop to bring back, whoever asked; only a tunnel
-  // that failed, or a service that went away, is.
-  if (after === "disconnected" && state.overview?.helper !== "missing") return;
+  // that failed, or a service that went away or started over, is. (When
+  // sing-box itself stops, the service says "failed".)
+  if (after === "disconnected" && state.overview?.helper !== "missing" && !helperRestarted) return;
   state.dropped = true;
   const coming = state.autoReconnect || state.options.killSwitch;
   notifyUser(
@@ -2389,7 +2502,10 @@ async function connectTo(locationId: string): Promise<boolean> {
   state.cancelConnect = false;
   let failure: unknown = null;
   try {
-    await backend.connect(locationId, JSON.parse(sent) as ConnectOptions);
+    const options = JSON.parse(sent) as ConnectOptions;
+    // A skipped site's videos and files come from other addresses too (see skip.ts).
+    options.bypassDomains = withCompanions(options.bypassDomains, MAX_SKIPPED.domain);
+    await backend.connect(locationId, options);
   } catch (e) {
     failure = e;
   }
@@ -2530,32 +2646,18 @@ function closeAnnouncement(id: number) {
 }
 
 /** Moves the speed test's bar to `percent` over `seconds`. */
-function speedTestBar(percent: number, seconds: number) {
-  const fill = $("#speedtest-fill") as HTMLElement | null;
-  if (!fill) return;
-  fill.style.transition = seconds > 0 ? `width ${seconds}s linear` : "none";
-  // Reading the width makes the browser apply the last step before this one starts.
-  void fill.offsetWidth;
-  fill.style.width = `${percent}%`;
-}
-
 /** Download, then upload. The server allows one test a minute and a few a day. */
 async function runSpeedTest() {
   if (state.speedTest.phase) return;
+  // The bar under it only shows that the test is running (see styles.css):
+  // how long each part takes isn't known beforehand.
   state.speedTest = { phase: "down", down: null, up: null, error: "" };
   updateHome();
-  // The download runs for up to 8 seconds and the upload for about 6: the
-  // bar moves through its first part and then the rest in those times.
-  speedTestBar(0, 0);
-  speedTestBar(60, 8);
   try {
     state.speedTest.down = await backend.speedTestDownload();
     state.speedTest.phase = "up";
     updateHome();
-    speedTestBar(60, 0.2);
-    speedTestBar(97, 6);
     state.speedTest.up = await backend.speedTestUpload();
-    speedTestBar(100, 0.2);
   } catch (e) {
     state.speedTest.error = asApiError(e).message;
   }
@@ -2702,7 +2804,10 @@ async function refreshOverview() {
     if (asked !== overviewAsked) return;
     const before = tunnelState();
     state.overview = ov;
-    watchConnection(before, tunnelState());
+    const started = ov.status?.helperStarted;
+    const helperRestarted = !!started && !!state.helperStarted && started !== state.helperStarted;
+    if (started) state.helperStarted = started;
+    watchConnection(before, tunnelState(), helperRestarted);
     if (before !== tunnelState() && state.screen === "home") updateHome();
     noteBaseline();
     void leaveTroubledLocation();
@@ -2845,7 +2950,7 @@ async function leaveTroubledLocation() {
   if (kind !== state.trouble.kind) state.trouble = { kind, since: now };
   if (!kind || !current || state.busy) return;
   if (now - state.trouble.since < (kind === "down" ? DOWN_FOR : SLOW_FOR) || now - state.movedAt < MOVE_AT_MOST_EVERY) return;
-  const target = otherLocation(current, kind);
+  const target = otherLocation(current);
   if (!target) return;
   state.trouble = { kind: "", since: now };
   state.movedAt = now;
@@ -2870,18 +2975,34 @@ async function leaveTroubledLocation() {
   updateHome();
 }
 
+/**
+ * Measures every location. While connected the helper measures outside the
+ * tunnel. While the VPN is being turned on or off the routes are changing,
+ * so nothing is measured then. A location that doesn't answer shows "—"
+ * at once, never its last number; when nothing could be measured at all,
+ * the last pings stay and turn faded once they are old.
+ */
 async function refreshPings() {
-  // While connected the helper measures outside the tunnel; while connecting nothing can.
-  if (!state.account || tunnelState() === "connecting") return;
+  if (!state.account || state.pending || tunnelState() === "connecting") return;
+  const network = (await backend.networkId().catch(() => null)) ?? "";
+  // Pings from another network say nothing about this one.
+  for (const [id, r] of Object.entries(state.pings)) {
+    if (network && r.network && r.network !== network) delete state.pings[id];
+  }
   try {
     const measured = await backend.pingLocations();
-    // A location that didn't answer keeps its last ping rather than losing it.
-    for (const [id, ms] of Object.entries(measured)) if (ms != null) state.pings[id] = ms;
-    saved.set("pings", JSON.stringify(state.pings));
-    updateLocations();
+    const at = Date.now();
+    if (!state.pending && tunnelState() !== "connecting") {
+      for (const [id, ms] of Object.entries(measured)) state.pings[id] = { ms, at, network };
+    }
   } catch {
-    /* pings are only a hint */
+    /* nothing could be measured right now */
   }
+  // Locations that are gone aren't kept.
+  const ids = new Set((state.account?.locations ?? []).map((l) => l.id));
+  for (const id of Object.keys(state.pings)) if (!ids.has(id)) delete state.pings[id];
+  saved.set("pings", JSON.stringify(state.pings));
+  updateLocations();
 }
 
 async function start() {
@@ -3013,25 +3134,31 @@ async function takeLaunchAction() {
   if (tstate !== "connected" && tstate !== "connecting") await togglePower();
 }
 
-/** False while CakeVPN sits in the tray or the window is minimized. */
+/**
+ * The window can be seen: not minimized, not in the tray, and not covered
+ * whole by other windows (the web view tells, through document.hidden).
+ */
 function windowVisible(): boolean {
   return !document.hidden && state.overview?.windowVisible !== false;
 }
 
-/** The window is in front: nothing covers it and the person is using it. */
+/** The window is in front: it can be seen and the person is using it. */
 function windowInFront(): boolean {
   return windowVisible() && document.hasFocus();
 }
 
 /**
- * How often each thing is checked (ms): every 2 seconds while the window is
- * in front, every second while the VPN is connecting or disconnecting (so
- * the button changes as soon as it's done); covered by another app or in the
- * tray, only every 10 seconds, enough to notice the VPN going up or down.
+ * How often each thing is checked (ms): every 2 seconds while the window
+ * can be seen, every second while the VPN is connecting or disconnecting
+ * (so the button changes as soon as it's done); minimized, covered or in
+ * the tray, only every 10 seconds, enough to notice the VPN going up or down.
+ *
+ * Seen is enough, it needn't have the focus: CakeVPN open on a second
+ * screen or next to a game keeps its timer and speed moving.
  */
 const PACE = {
   // A little under the full seconds, so a timer that fires a moment early doesn't skip a turn.
-  overview: { changing: 900, inFront: 1_900, hidden: 10_000 },
+  overview: { changing: 900, visible: 1_900, hidden: 10_000 },
   account: { visible: 10_000, hiddenConnected: 60_000, hidden: 5 * 60_000, unreachable: 30_000 },
   pings: 30_000,
   /** Public Wi-Fi: often enough to turn the VPN on soon after joining one. */
@@ -3066,9 +3193,9 @@ function inBackground(name: string, job: () => Promise<unknown>, rerun = false) 
     });
 }
 
-/** Pauses what still moves on the page (the connecting spinner) while nobody looks at it. */
+/** Pauses what still moves on the page (the connecting spinner) while it can't be seen. */
 function markIdle() {
-  document.documentElement.classList.toggle("idle", !windowInFront());
+  document.documentElement.classList.toggle("idle", !windowVisible());
 }
 
 /**
@@ -3081,15 +3208,15 @@ async function tick(returned = false) {
   ticking = true;
   try {
     const now = Date.now();
-    // "Looking" means the window is open and in front. Covered by another
-    // app, minimized or in the tray all count as not looking.
-    let looking = windowInFront() || returned;
+    // "Looking" means the window can be seen, with or without the focus.
+    // Minimized, covered whole or in the tray all count as not looking.
+    let looking = windowVisible() || returned;
     const changing = !!state.pending || tunnelState() === "connecting";
-    const overviewEvery = changing ? PACE.overview.changing : looking ? PACE.overview.inFront : PACE.overview.hidden;
+    const overviewEvery = changing ? PACE.overview.changing : looking ? PACE.overview.visible : PACE.overview.hidden;
     if (now - state.last.overview >= overviewEvery || returned) {
       state.last.overview = now;
       await refreshOverview();
-      looking = windowInFront();
+      looking = windowVisible();
       if (state.screen === "code" && state.lockedUntil > 0) {
         if (state.lockedUntil <= Date.now()) {
           state.lockedUntil = 0;
@@ -3104,7 +3231,10 @@ async function tick(returned = false) {
     if (looking && state.screen === "home") updateHome();
 
     const connected = tunnelState() === "connected";
-    let accountEvery = looking ? PACE.account.visible : connected ? PACE.account.hiddenConnected : PACE.account.hidden;
+    // The account (load bars, messages) asks the server: as before, often
+    // only while the window is in front, not whenever it can be seen.
+    const inFront = windowInFront() || returned;
+    let accountEvery = inFront ? PACE.account.visible : connected ? PACE.account.hiddenConnected : PACE.account.hidden;
     // A server that can't be reached (and no VPN to reach it through) is asked less often.
     if (state.offline && !connected) accountEvery = Math.max(accountEvery, PACE.account.unreachable);
     if (now - state.lastRefresh >= accountEvery) inBackground("account", refreshAccount);

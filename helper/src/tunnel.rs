@@ -100,6 +100,8 @@ struct Inner {
 pub struct Tunnel {
     paths: Paths,
     inner: Mutex<Inner>,
+    /// When this helper started (seconds since 1970), for the status.
+    started: u64,
 }
 
 fn now_secs() -> u64 {
@@ -118,7 +120,7 @@ fn free_local_port() -> std::io::Result<u16> {
 
 impl Tunnel {
     pub fn new(paths: Paths) -> Arc<Tunnel> {
-        Arc::new(Tunnel { paths, inner: Mutex::new(Inner::default()) })
+        Arc::new(Tunnel { paths, inner: Mutex::new(Inner::default()), started: now_secs() })
     }
 
     /// Installs a signed CakeVPN update without asking for permission (Windows).
@@ -192,6 +194,7 @@ impl Tunnel {
             quality: inner.tracker.quality(),
             up_bytes: inner.up_bytes,
             down_bytes: inner.down_bytes,
+            helper_started: Some(self.started),
         }
     }
 
@@ -327,22 +330,8 @@ impl Tunnel {
             }
             (inner.gateway, self.paths.capture == singbox::Capture::Tun)
         };
-        let tasks: Vec<_> = targets
-            .into_iter()
-            .map(|target| {
-                tokio::spawn(async move {
-                    let ms = ping::tcp_outside_tunnel(gateway, &target.host, target.port, through_tun).await;
-                    (target.id, ms)
-                })
-            })
-            .collect();
-        let mut pings = HashMap::new();
-        for task in tasks {
-            if let Ok((id, ms)) = task.await {
-                pings.insert(id, ms);
-            }
-        }
-        Ok(pings)
+        let targets = targets.into_iter().map(|t| (t.id, t.host, t.port)).collect();
+        ping::locations_outside_tunnel(gateway, targets, through_tun).await
     }
 
     /// Starts sing-box with a config written by `connect`. A fresh start

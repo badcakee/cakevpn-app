@@ -147,27 +147,35 @@ function cityKey(city: string): string {
     .toLowerCase();
 }
 
-function titleCase(text: string): string {
-  return text.replace(/\b[a-z]/g, (c) => c.toUpperCase());
-}
-
 export interface Place {
   /** Position on the map, in worldmap.ts units. */
   x: number;
   y: number;
-  /** The city's name for the label, e.g. "Gravelines". */
-  city: string;
+  /** The city's name for the label, e.g. "Gravelines"; null when the panel names none. */
+  city: string | null;
 }
 
 /**
- * Where a location is on the map: the city the panel names, or the usual
- * city for its country. Null when neither is known, so it gets no pin.
+ * Where a location is on the map: the place the panel sends in degrees,
+ * else the city the panel names, else somewhere in its country. Null when
+ * none of these is known, so it gets no pin.
+ *
+ * The label only ever shows the city the panel named. A pin placed by the
+ * country alone shows no city: one picked for the country ("Gravelines" for
+ * France) would often be the wrong one (a server in Paris called Gravelines).
  */
-export function placeOf(location: { city?: string; country: string }): Place | null {
-  const named = location.city ? cityKey(location.city) : "";
-  const key = CITIES[named] ? named : COUNTRY_CITY[(location.country || "").toUpperCase()];
-  const at = key ? CITIES[key] : undefined;
+export function placeOf(location: { city?: string; country: string; lat?: number; lon?: number }): Place | null {
+  const city = location.city?.split(",")[0].trim() || null;
+  const { lat, lon } = location;
+  let at: readonly [number, number] | undefined;
+  if (typeof lat === "number" && typeof lon === "number" && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+    at = [lat, lon];
+  } else {
+    const named = location.city ? cityKey(location.city) : "";
+    const key = CITIES[named] ? named : COUNTRY_CITY[(location.country || "").toUpperCase()];
+    at = key ? CITIES[key] : undefined;
+  }
   if (!at) return null;
   const [x, y] = project(at[0], at[1]);
-  return { x, y, city: CITIES[named] && location.city ? location.city.split(",")[0].trim() : titleCase(key) };
+  return { x, y, city };
 }
