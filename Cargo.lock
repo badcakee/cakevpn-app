@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "cakevpn"
-version = "1.9.4"
+version = "1.9.5"
 dependencies = [
  "bytes",
  "cakevpn-helper",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "cakevpn-helper"
-version = "1.9.4"
+version = "1.9.5"
 dependencies = [
  "base64 0.22.1",
  "cakevpn-proto",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "cakevpn-proto"
-version = "1.9.4"
+version = "1.9.5"
 dependencies = [
  "serde",
  "serde_json",

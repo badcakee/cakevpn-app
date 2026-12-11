@@ -14,6 +14,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 cakevpn-proto = { path = "../proto" }
+# The tunnel on Android (see src/phone.rs), and the pings to the locations
+# everywhere: the app measures the same way as the helper.
+cakevpn-helper = { path = "../helper" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
@@ -40,7 +43,6 @@ netdev = { version = "0.46", default-features = false, features = ["gateway"] }
 
 # Android: the tunnel runs inside the app (see src/phone.rs).
 [target.'cfg(target_os = "android")'.dependencies]
-cakevpn-helper = { path = "../helper" }
 tun2proxy = { version = "0.8.4", default-features = false }
 libc = "0.2"
 

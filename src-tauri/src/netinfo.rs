@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Serialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -268,53 +268,16 @@ pub async fn dns_path() -> DnsPath {
     }
 }
 
-/// One timed TCP connection, in microseconds; `None` when it didn't connect
-/// within `PING_TIMEOUT_MS`.
-async fn probe(target: std::net::SocketAddr) -> Option<u64> {
-    let start = Instant::now();
-    let connect = tokio::net::TcpStream::connect(target);
-    match tokio::time::timeout(Duration::from_millis(cakevpn_proto::PING_TIMEOUT_MS), connect).await {
-        Ok(Ok(_)) => Some(start.elapsed().as_micros() as u64),
-        _ => None,
-    }
-}
-
-/// A location's ping: the middle of `PING_PROBES` connections one after
-/// another (see `ping_from_probes`); `None` when it didn't answer.
-async fn ping_location(host: &str, port: u16) -> Option<u32> {
-    use cakevpn_proto::{ping_from_probes, PING_PROBES, PING_TIMEOUT_MS};
-    let lookup = tokio::time::timeout(Duration::from_millis(PING_TIMEOUT_MS), tokio::net::lookup_host((host, port))).await;
-    let target = lookup.ok()?.ok()?.find(|a| a.is_ipv4())?;
-    let mut probes = Vec::with_capacity(PING_PROBES);
-    for _ in 0..PING_PROBES {
-        probes.push(probe(target).await);
-    }
-    ping_from_probes(&probes)
-}
-
 /// Pings every location (id, host, port) straight from this computer, for
-/// while CakeVPN's tunnel is down; `None` for one that didn't answer.
+/// while CakeVPN's tunnel is down; `None` for one that didn't answer. The
+/// same measurement the helper makes while connected (and Android's), see
+/// `cakevpn_helper::ping::locations_outside_tunnel`.
 ///
-/// `Err` when a tunnel answered instead (a connection to `NOWHERE` went
-/// through): CakeVPN's own sing-box left behind by a helper that stopped,
-/// or another VPN that accepts connections itself. Those times are this
-/// computer's, the same few milliseconds for every location.
+/// `Err` when what answered wasn't the locations: CakeVPN's own sing-box left
+/// behind by a helper that stopped, another VPN, or an antivirus or network
+/// answering secure-web connections itself that also answers pings.
 pub async fn ping_locations(targets: Vec<(String, String, u16)>) -> Result<std::collections::HashMap<String, Option<u32>>, String> {
-    let canary = tokio::spawn(probe(std::net::SocketAddr::V4(cakevpn_proto::NOWHERE)));
-    let mut measuring = tokio::task::JoinSet::new();
-    for (id, host, port) in targets {
-        measuring.spawn(async move { (id, ping_location(&host, port).await) });
-    }
-    let mut pings = std::collections::HashMap::new();
-    while let Some(done) = measuring.join_next().await {
-        if let Ok((id, ms)) = done {
-            pings.insert(id, ms);
-        }
-    }
-    if canary.await.ok().flatten().is_some() {
-        return Err("the pings were answered by a tunnel on this computer".into());
-    }
-    Ok(pings)
+    cakevpn_helper::ping::locations_outside_tunnel(None, targets, false).await
 }
 
 #[cfg(test)]

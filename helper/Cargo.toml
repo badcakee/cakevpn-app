@@ -39,5 +39,7 @@ windows-sys = { version = "0.60", features = [
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",
   "Win32_System_Memory",
+  # IcmpSendEcho2Ex (pings sent from a chosen address) takes an APC routine type from here.
+  "Win32_System_IO",
   "Win32_Storage_FileSystem",
 ] }

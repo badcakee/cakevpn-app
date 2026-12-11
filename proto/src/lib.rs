@@ -46,7 +46,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 ///     second; a crash while listing network cards can't stop the helper;
 ///     skipped apps match whatever the letters' case, and on a Mac the whole
 ///     app (its helper programs too); the status says when the helper started.
-pub const HELPER_REVISION: u32 = 15;
+/// 16: pings aren't fooled by a program or network that answers secure-web
+///     connections (port 443) itself, like antivirus HTTPS scanning or
+///     AdGuard: the fake answers came back in a few milliseconds for every
+///     location. Where that happens the locations are pinged with ICMP.
+pub const HELPER_REVISION: u32 = 16;
 
 /// The oldest helper the app still works with. Revision 9 only adds
 /// silent updates on Windows, where the installer updates the helper anyway,
@@ -60,6 +64,8 @@ pub const HELPER_REVISION: u32 = 15;
 /// those settings instead. Nor 15: a Mac with skipped apps is offered
 /// "Set up" there; with an older helper, pings while connected can still
 /// come out wrong after a change of network, not worth a password prompt.
+/// Nor 16, for the same reason (its pings while connected are right behind
+/// an antivirus that answers secure-web connections itself).
 pub const MIN_HELPER_REVISION: u32 = 12;
 
 /// Most locations one ping request can name.
@@ -193,11 +199,14 @@ pub const PING_PROBES: usize = 3;
 pub const PING_TIMEOUT_MS: u64 = 1000;
 
 /// An address that exists nowhere on the internet (TEST-NET-1, RFC 5737).
-/// Outside the VPN a connection to it never succeeds; inside the VPN,
-/// sing-box accepts every connection itself before it even tries to reach
-/// the place. So when this one "connects", the probes went into the tunnel
-/// and the times measured there are the computer's own, not the locations'.
-pub const NOWHERE: std::net::SocketAddrV4 = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 9);
+/// Nothing there ever answers. So when a connection to it on the locations'
+/// own port "connects", or it answers a ping, something on the way answered
+/// instead: sing-box inside the VPN (it accepts every connection itself
+/// before it even tries to reach the place), or an antivirus, AdGuard or a
+/// network that takes over secure-web connections (port 443). The times
+/// measured then are that program's, the same few milliseconds for every
+/// location, not the locations'.
+pub const NOWHERE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 1);
 
 /// A location's ping from its probes, each the round trip in microseconds or
 /// `None` without an answer: the middle of the answers when most probes got
