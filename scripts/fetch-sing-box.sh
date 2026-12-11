@@ -25,12 +25,24 @@ fetch_tar() { # arch -> path of the extracted binary
   echo "$WORK/$name/sing-box"
 }
 
+unpack_zip() { # a .zip in the current folder, unpacked here
+  if command -v unzip >/dev/null; then
+    unzip -q "$1"
+  # GitHub's Windows machines no longer have unzip (December 2026); Windows'
+  # own tar reads zip files (Git Bash's tar doesn't).
+  elif [ -x /c/Windows/System32/tar.exe ]; then
+    /c/Windows/System32/tar.exe -xf "$1"
+  else
+    python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall()' "$1"
+  fi
+}
+
 mkdir -p "$OUT"
 case "$TARGET" in
   x86_64-pc-windows-msvc)
     name=sing-box-$VERSION-windows-amd64
     curl -fsSL -o "$WORK/$name.zip" "$BASE/$name.zip"
-    (cd "$WORK" && unzip -q "$name.zip")
+    (cd "$WORK" && unpack_zip "$name.zip")
     cp "$WORK/$name/sing-box.exe" "$OUT/sing-box-$TARGET.exe"
     ;;
   universal-apple-darwin)
